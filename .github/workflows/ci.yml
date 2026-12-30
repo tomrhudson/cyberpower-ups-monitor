@@ -9,14 +9,18 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         python-version: ["3.9", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # Ubuntu 26.04 lacks a setup-python build for the supported Python 3.9 minimum.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
+          version: '0.14.0'
+          enable-cache: false
       - name: Run unit tests
-        run: PYTHONPATH=src python -m unittest discover -s tests -v
+        env:
+          PYTHONPATH: src
+        run: uv run --no-project --managed-python --python "${{ matrix.python-version }}" python -m unittest discover -s tests -v
