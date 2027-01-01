@@ -144,6 +144,7 @@ class Database:
             connection.executescript(SCHEMA)
 
     def ingest(self, payload: dict[str, Any]) -> None:
+        payload = validate_payload(payload)
         received_at = utc_now()
         collector = payload["collector"]
         device = payload["device"]
