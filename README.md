@@ -38,6 +38,14 @@ Power history shows total output in watts over 1 hour, 6 hours, 24 hours or 7 da
 
 The room illustration appears for four active units matching Main Rack, RPS, AI Rack and Workstation by name. Other inventories retain the readings list. The illustration is schematic. Paths show status, and their animation speed is independent of wattage. A stale feed stops animating and its readings clear. A dash means unavailable. A measured zero remains visible.
 
+### Battery and load percentages
+
+Send percentages as JSON numbers. Battery charge must be between 0 and 100 inclusive. Load can exceed 100% during an overload. Both readings must be finite and nonnegative. Zero is a valid measurement.
+
+An invalid percentage leaves the rest of the sample intact. The monitor returns null for unavailable readings, shows a dash on the card, leaves a gap in device history and omits unavailable battery readings from Prometheus. It applies the same checks to older samples without rewriting them.
+
+PowerPanel estimates load from current-hour average watts and rated watts only when the load field is null or empty. A reported zero stays zero. An invalid reported load stays unavailable.
+
 ## Architecture
 
 ```text

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from ups_monitor.db import Database, validate_payload
@@ -52,6 +53,80 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual([r["power_watts"] for r in history], [240, 0])
             self.assertEqual([r["load_percent"] for r in history], [24, 0])
             self.assertEqual([r["output_voltage"] for r in history], [121, 121])
+
+    def test_invalid_percentages_leave_other_telemetry_intact(self) -> None:
+        for invalid in [-1, float("nan"), float("inf"), True, False, "42", "N/A", {}, []]:
+            with self.subTest(invalid=invalid):
+                payload = sample_payload()
+                payload["sample"].update(battery_charge=invalid, load_percent=invalid)
+                validated = validate_payload(payload)
+                self.assertIsNone(validated["sample"]["battery_charge"])
+                self.assertIsNone(validated["sample"]["load_percent"])
+                self.assertEqual(validated["sample"]["power_watts"], 378.5)
+                self.assertEqual(validated["events"], payload["events"])
+                json.dumps(validated, allow_nan=False)
+
+    def test_omitted_percentages_remain_unavailable(self) -> None:
+        payload = sample_payload()
+        del payload["sample"]["battery_charge"]
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            db.ingest(validate_payload(payload))
+            for row in (db.list_devices({}, 180)[0], db.device_history("TEST123", 6, 1)[0]):
+                self.assertIsNone(row["battery_charge"])
+                self.assertIsNone(row["load_percent"])
+            self.assertNotIn("ups_battery_charge_percent{", db.metrics({}, 180))
+
+    def test_percentage_storage_history_and_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            expected = []
+            for charge, load, pair in [
+                (0, 0, (0, 0)),
+                (100, 115.5, (100, 115.5)),
+                (48.5, -1, (48.5, None)),
+                (150, 115, (None, 115)),
+                (None, None, (None, None)),
+            ]:
+                payload = sample_payload()
+                payload["sample"].update(battery_charge=charge, load_percent=load,
+                                         power_measurement="HID instantaneous real power")
+                db.ingest(validate_payload(payload))
+                expected.append(pair)
+                device = db.list_devices({}, 180)[0]
+                self.assertEqual((device["battery_charge"], device["load_percent"]), pair)
+                metrics = [line.split()[-1] for line in db.metrics({}, 180).splitlines()
+                           if line.startswith("ups_battery_charge_percent{")]
+                self.assertEqual(metrics, [] if pair[0] is None else [str(float(pair[0]))])
+            history = db.device_history("TEST123", 6, 10)
+            self.assertEqual([(r["battery_charge"], r["load_percent"]) for r in history], expected)
+            with closing(db.connect()) as conn:
+                rows = conn.execute(
+                    "SELECT battery_charge, load_percent, payload_json FROM samples ORDER BY id"
+                ).fetchall()
+                self.assertEqual(len(rows), len(expected))
+                for row, pair in zip(rows, expected):
+                    self.assertEqual(row[:2], pair)
+                    sample = json.loads(row["payload_json"])["sample"]
+                    self.assertEqual((sample["battery_charge"], sample["load_percent"]), pair)
+
+    def test_legacy_bad_percentages_are_unavailable_on_read(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            db.ingest(validate_payload(sample_payload()))
+            for charge, load, expected in [
+                (150, 115, (None, 115)), ("N/A", -1, (None, None)),
+                (True, "42", (None, None)), (0, 0, (0, 0)),
+            ]:
+                payload = sample_payload()
+                payload["sample"].update(battery_charge=charge, load_percent=load)
+                with closing(db.connect()) as conn, conn:
+                    conn.execute("UPDATE samples SET battery_charge=?, load_percent=?, payload_json=?",
+                                 (charge, load, json.dumps(payload)))
+                for row in (db.list_devices({}, 180)[0], db.device_history("TEST123", 6, 1)[0]):
+                    self.assertEqual((row["battery_charge"], row["load_percent"]), expected)
+                if expected[0] is None:
+                    self.assertNotIn("ups_battery_charge_percent{", db.metrics({}, 180))
 
     def test_reject_invalid_apparent_power(self) -> None:
         for invalid in [-1, float("nan"), float("inf"), False, "12", {}]:
