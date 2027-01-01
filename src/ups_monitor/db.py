@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -74,21 +74,38 @@ ON events(event_time DESC);
 """
 
 
-# Older samples can contain booleans or text coerced to numbers by SQLite.
-# Check the original JSON types before trusting the two REAL columns.
-PERCENTAGE_COLUMNS = """
+# SQLite can coerce booleans and numeric strings into REAL values. Check
+# the original JSON types when reading samples written by older versions.
+POWER_WATTS_COLUMN = """
+    CASE WHEN json_type(s.payload_json, '$.sample.power_watts') IN ('integer', 'real')
+         THEN s.power_watts END AS power_watts
+"""
+READING_COLUMNS = f"""
     CASE WHEN json_type(s.payload_json, '$.sample.battery_charge') IN ('integer', 'real')
          THEN s.battery_charge END AS battery_charge,
     CASE WHEN json_type(s.payload_json, '$.sample.load_percent') IN ('integer', 'real')
-         THEN s.load_percent END AS load_percent
+         THEN s.load_percent END AS load_percent,
+    CASE WHEN json_type(s.payload_json, '$.sample.runtime_minutes') IN ('integer', 'real')
+         THEN s.runtime_minutes END AS runtime_minutes,
+    {POWER_WATTS_COLUMN}
 """
 
 
-def normalize_percentages(sample: dict[str, Any]) -> dict[str, Any]:
+def nonnegative_reading(value: Any) -> float | None:
+    # Check the range before conversion so even oversized JSON integers are safe.
+    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+        return None
+    return float(value)
+
+
+def normalize_readings(sample: dict[str, Any]) -> dict[str, Any]:
     if "battery_charge" in sample:
         sample["battery_charge"] = percentage(sample["battery_charge"], battery=True)
     if "load_percent" in sample:
         sample["load_percent"] = percentage(sample["load_percent"], battery=False)
+    for field in ("runtime_minutes", "power_watts"):
+        if field in sample:
+            sample[field] = nonnegative_reading(sample[field])
     return sample
 
 
@@ -98,12 +115,12 @@ def utc_now() -> str:
 
 def measured_watts(row: Any, at: float, max_age: int) -> float | None:
     """Require fresh instantaneous telemetry, including measured zero."""
-    watts = row["power_watts"]
+    watts = nonnegative_reading(row["power_watts"])
     if row["power_measurement"] not in (
         "HID instantaneous real power", "NUT instantaneous real power"
     ):
         return None
-    if not isinstance(watts, (int, float)) or not math.isfinite(watts) or watts < 0:
+    if watts is None:
         return None
     received = parse_timestamp(row["received_at"])
     observed = parse_timestamp(row["power_observed_at"] or row["source_timestamp"])
@@ -271,12 +288,10 @@ class Database:
                     s.received_at,
                     s.collector,
                     s.status,
-                    {PERCENTAGE_COLUMNS},
-                    s.runtime_minutes,
+                    {READING_COLUMNS},
                     s.input_voltage,
                     s.output_voltage,
                     s.output_current,
-                    s.power_watts,
                     s.power_observed_at,
                     json_extract(s.payload_json, '$.sample.apparent_power_va') AS apparent_power_va,
                     json_extract(s.payload_json, '$.sample.power_measurement') AS power_measurement
@@ -291,7 +306,7 @@ class Database:
                 """
             ).fetchall()
 
-        by_serial = {row["serial"]: normalize_percentages(dict(row)) for row in rows}
+        by_serial = {row["serial"]: normalize_readings(dict(row)) for row in rows}
         for serial, metadata in configured.items():
             by_serial.setdefault(
                 serial,
@@ -365,10 +380,10 @@ class Database:
             connection.execute("BEGIN")
             for serial in serials:
                 rows = connection.execute(
-                    """
-                    SELECT received_at, source_timestamp, power_observed_at, power_watts,
+                    f"""
+                    SELECT received_at, source_timestamp, power_observed_at, {POWER_WATTS_COLUMN},
                            json_extract(payload_json, '$.sample.power_measurement') AS power_measurement
-                    FROM samples WHERE serial = ? AND received_at >= ?
+                    FROM samples s WHERE serial = ? AND received_at >= ?
                     ORDER BY received_at, id
                     """,
                     (serial, since),
@@ -403,8 +418,7 @@ class Database:
             rows = connection.execute(
                 f"""
                 SELECT source_timestamp, received_at, collector, status,
-                       {PERCENTAGE_COLUMNS}, runtime_minutes, input_voltage,
-                       output_voltage, output_current, power_watts,
+                       {READING_COLUMNS}, input_voltage, output_voltage, output_current,
                        json_extract(payload_json, '$.sample.apparent_power_va') AS apparent_power_va
                 FROM samples s
                 WHERE serial = ? AND received_at >= ?
@@ -413,7 +427,7 @@ class Database:
                 """,
                 (serial, since.isoformat(), limit),
             ).fetchall()
-        return [normalize_percentages(dict(row)) for row in reversed(rows)]
+        return [normalize_readings(dict(row)) for row in reversed(rows)]
 
     def recent_events(self, limit: int) -> list[dict[str, Any]]:
         with closing(self.connect()) as connection, connection:
@@ -505,7 +519,7 @@ def validate_payload(payload: Any) -> dict[str, Any]:
         require_string(event, "timestamp", 64)
         require_string(event, "description", 500)
 
-    return {**payload, "sample": normalize_percentages(sample.copy())}
+    return {**payload, "sample": normalize_readings(sample.copy())}
 
 
 def require_string(value: dict[str, Any], key: str, max_length: int) -> None:
@@ -533,5 +547,6 @@ def escape_label(value: Any) -> str:
 def add_metric(
     lines: list[str], name: str, labels: str, value: Any
 ) -> None:
-    if value is not None:
-        lines.append(f"{name}{{{labels}}} {float(value)}")
+    reading = nonnegative_reading(value)
+    if reading is not None:
+        lines.append(f"{name}{{{labels}}} {reading}")

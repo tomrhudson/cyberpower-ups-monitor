@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -74,6 +75,20 @@ class FleetPowerTests(unittest.TestCase):
         live, history = self.readings()
         self.assertEqual(live["watts"], 105)
         self.assertEqual(history[-3:], [100, None, 105])
+
+    def test_legacy_boolean_watts_do_not_count_as_power(self):
+        for serial in "ABCD":
+            self.add(serial, 25)
+        with closing(self.db.connect()) as conn, conn:
+            # SQLite stores JSON true as 1 in the REAL column.
+            conn.execute(
+                "UPDATE samples SET power_watts=1, "
+                "payload_json=json_set(payload_json, '$.sample.power_watts', json('true')) "
+                "WHERE serial='D'"
+            )
+        live, history = self.readings()
+        self.assertEqual(live, {"watts": None, "reporting": 3, "total": 4})
+        self.assertIsNone(history[-1])
 
     def test_empty_fleet_does_not_report_zero(self):
         self.inventory.clear()
