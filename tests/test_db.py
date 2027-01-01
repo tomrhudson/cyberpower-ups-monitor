@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from ups_monitor.db import Database, validate_payload
+from ups_monitor.db import Database, add_metric, validate_payload
 from ups_monitor.server import build_summary
 
 from tests.helpers import sample_payload
@@ -170,6 +170,94 @@ class DatabaseTests(unittest.TestCase):
                     self.assertEqual((row["battery_charge"], row["load_percent"]), expected)
                 if expected[0] is None:
                     self.assertNotIn("ups_battery_charge_percent{", db.metrics({}, 180))
+
+    def test_bad_reading_only_omits_its_own_metric(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            for serial in ("A", "B", "C"):
+                peer = sample_payload()
+                peer["device"]["serial"] = serial
+                db.ingest(peer)
+
+            payload = sample_payload()
+            payload["device"]["serial"] = "D"
+            for runtime, watts, missing in [
+                ("N/A", 150, "ups_runtime_minutes"),
+                (12, "N/A", "ups_power_watts"),
+                (0, 0, None),
+            ]:
+                with self.subTest(runtime=runtime, watts=watts):
+                    payload["sample"].update(runtime_minutes=runtime, power_watts=watts)
+                    db.ingest(payload)
+                    metrics = db.metrics({}, 180).splitlines()
+                    for name, value in [
+                        ("ups_monitor_up", 1),
+                        ("ups_battery_charge_percent", 100),
+                        ("ups_runtime_minutes", runtime),
+                        ("ups_power_watts", watts),
+                    ]:
+                        lines = [line for line in metrics if line.startswith(name + "{")]
+                        self.assertEqual(len(lines), 3 if name == missing else 4)
+                        values = [float(line.split()[-1]) for line in lines if 'serial="D"' in line]
+                        self.assertEqual(values, [] if name == missing else [value])
+
+    def test_invalid_runtime_and_watts_are_null_before_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            for bad in ("N/A", "", "42", True, False, -1, float("nan"), float("inf"),
+                        float("-inf"), 10**400, [], {}, None):
+                with self.subTest(value=bad):
+                    payload = sample_payload()
+                    payload["sample"].update(runtime_minutes=bad, power_watts=bad, load_percent=115)
+                    db.ingest(payload)
+                    self.assertIs(payload["sample"]["power_watts"], bad)
+                    with closing(db.connect()) as conn:
+                        row = conn.execute(
+                            "SELECT runtime_minutes, power_watts, payload_json FROM samples "
+                            "ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    self.assertEqual(row[:2], (None, None))
+                    stored = json.loads(row["payload_json"])
+                    json.dumps(stored, allow_nan=False)
+                    self.assertIsNone(stored["sample"]["runtime_minutes"])
+                    self.assertIsNone(stored["sample"]["power_watts"])
+                    self.assertEqual(stored["sample"]["load_percent"], 115)
+                    self.assertEqual(stored["events"], payload["events"])
+
+    def test_legacy_bad_readings_are_filtered_without_rewriting(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            payload = sample_payload()
+            db.ingest(payload)
+            for bad in ("N/A", "42", True, False, -1, float("inf")):
+                with self.subTest(value=bad):
+                    payload["sample"].update(runtime_minutes=bad, power_watts=bad)
+                    raw = json.dumps(payload)
+                    with closing(db.connect()) as conn, conn:
+                        conn.execute(
+                            "UPDATE samples SET runtime_minutes=?, power_watts=?, payload_json=?",
+                            (bad, bad, raw),
+                        )
+                    metrics = db.metrics({}, 180)
+                    self.assertIn("ups_battery_charge_percent{", metrics)
+                    self.assertNotIn("ups_runtime_minutes{", metrics)
+                    self.assertNotIn("ups_power_watts{", metrics)
+                    for row in (db.list_devices({}, 180)[0], db.device_history("TEST123", 1, 1)[0]):
+                        self.assertIsNone(row["runtime_minutes"])
+                        self.assertIsNone(row["power_watts"])
+                        json.dumps(row, allow_nan=False)
+                    with closing(db.connect()) as conn:
+                        stored = conn.execute("SELECT payload_json FROM samples").fetchone()
+                        self.assertEqual(stored[0], raw)
+
+    def test_metric_writer_skips_invalid_values_and_preserves_zero(self) -> None:
+        lines = []
+        for value in (None, True, False, "87%", "42", -1, float("nan"), float("inf"),
+                      float("-inf"), 10**400, [], {}, 0, 12.5):
+            with self.subTest(value=value):
+                add_metric(lines, "ups_power_watts", 'serial="A"', value)
+        self.assertEqual(lines, ['ups_power_watts{serial="A"} 0.0',
+                                 'ups_power_watts{serial="A"} 12.5'])
 
     def test_reject_invalid_apparent_power(self) -> None:
         for invalid in [-1, float("nan"), float("inf"), False, "12", {}]:
