@@ -11,6 +11,33 @@ from tests.helpers import sample_payload
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_hid_samples_and_legacy_history(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            payload = sample_payload()
+            db.ingest(validate_payload(payload))
+            self.assertIsNone(db.list_devices({}, 600)[0]["apparent_power_va"])
+            for watts, va, load in [(240, 255, 24), (0, 0, 0)]:
+                payload["sample"].update(power_watts=watts, apparent_power_va=va,
+                                         load_percent=load, output_voltage=121,
+                                         power_measurement="HID instantaneous real power")
+                db.ingest(validate_payload(payload))
+            latest = db.list_devices({}, 600)[0]
+            self.assertEqual(latest["power_measurement"], "HID instantaneous real power")
+            self.assertEqual(latest["apparent_power_va"], 0)
+            history = db.device_history("TEST123", 6, 2)
+            self.assertEqual([r["apparent_power_va"] for r in history], [255, 0])
+            self.assertEqual([r["power_watts"] for r in history], [240, 0])
+            self.assertEqual([r["load_percent"] for r in history], [24, 0])
+            self.assertEqual([r["output_voltage"] for r in history], [121, 121])
+
+    def test_reject_invalid_apparent_power(self) -> None:
+        for invalid in [-1, float("nan"), float("inf"), False, "12", {}]:
+            payload = sample_payload()
+            payload["sample"]["apparent_power_va"] = invalid
+            with self.assertRaises(ValueError):
+                validate_payload(payload)
+
     def test_ingest_and_list_devices(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Database(Path(temporary) / "monitor.sqlite3")

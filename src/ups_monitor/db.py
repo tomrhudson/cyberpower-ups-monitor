@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -74,6 +76,37 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def measured_watts(row: Any, at: float, max_age: int) -> float | None:
+    """Require fresh instantaneous telemetry, including measured zero."""
+    watts = row["power_watts"]
+    if row["power_measurement"] not in (
+        "HID instantaneous real power", "NUT instantaneous real power"
+    ):
+        return None
+    if not isinstance(watts, (int, float)) or not math.isfinite(watts) or watts < 0:
+        return None
+    received = parse_timestamp(row["received_at"])
+    observed = parse_timestamp(row["power_observed_at"] or row["source_timestamp"])
+    if not received or not observed or not 0 <= at - received.timestamp() <= max_age:
+        return None
+    # Tolerate a small difference between collector and monitor clocks.
+    if not -30 <= at - observed.timestamp() <= max_age:
+        return None
+    return watts
+
+
+def fleet_power(devices: list[dict[str, Any]], stale_seconds: int) -> dict[str, Any]:
+    active = [d for d in devices if d["active"]]
+    now = datetime.now(timezone.utc).timestamp()
+    values = [measured_watts(d, now, stale_seconds) for d in active if not d["stale"]]
+    ready = [value for value in values if value is not None]
+    return {
+        "total": len(active),
+        "reporting": len(ready),
+        "watts": round(sum(ready), 2) if active and len(ready) == len(active) else None,
+    }
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -87,7 +120,7 @@ class Database:
         return connection
 
     def initialize(self) -> None:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             connection.executescript(SCHEMA)
 
     def ingest(self, payload: dict[str, Any]) -> None:
@@ -97,7 +130,7 @@ class Database:
         sample = payload["sample"]
         serial = device["serial"]
 
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             connection.execute(
                 """
                 INSERT INTO collectors(name, hostname, version, first_seen, last_seen)
@@ -208,7 +241,7 @@ class Database:
         configured: dict[str, dict[str, Any]],
         stale_after_seconds: int,
     ) -> list[dict[str, Any]]:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             rows = connection.execute(
                 """
                 SELECT
@@ -224,12 +257,14 @@ class Database:
                     s.output_current,
                     s.load_percent,
                     s.power_watts,
-                    s.power_observed_at
+                    s.power_observed_at,
+                    json_extract(s.payload_json, '$.sample.apparent_power_va') AS apparent_power_va,
+                    json_extract(s.payload_json, '$.sample.power_measurement') AS power_measurement
                 FROM devices d
                 LEFT JOIN samples s ON s.id = (
                     SELECT id FROM samples
                     WHERE serial = d.serial
-                    ORDER BY received_at DESC
+                    ORDER BY received_at DESC, id DESC
                     LIMIT 1
                 )
                 ORDER BY d.first_seen
@@ -260,6 +295,8 @@ class Database:
                     "output_current": None,
                     "load_percent": None,
                     "power_watts": None,
+                    "apparent_power_va": None,
+                    "power_measurement": None,
                     "power_observed_at": None,
                 },
             )
@@ -294,27 +331,72 @@ class Database:
         result.sort(key=lambda item: (order.get(item["serial"], 999), item["name"]))
         return result
 
+    def power_history(
+        self, devices: list[dict[str, Any]], hours: int, stale_seconds: int
+    ) -> dict[str, Any]:
+        """Align asynchronous reports at UTC minute boundaries, without lookahead."""
+        serials = [d["serial"] for d in devices if d["active"]]
+        end = int(datetime.now(timezone.utc).timestamp()) // 60 * 60
+        start = end - hours * 3600
+        since = datetime.fromtimestamp(start - stale_seconds, timezone.utc).isoformat()
+        totals = [0.0] * (hours * 60 + 1)
+        counts = [0] * len(totals)
+        with closing(self.connect()) as connection, connection:
+            connection.execute("BEGIN")
+            for serial in serials:
+                rows = connection.execute(
+                    """
+                    SELECT received_at, source_timestamp, power_observed_at, power_watts,
+                           json_extract(payload_json, '$.sample.power_measurement') AS power_measurement
+                    FROM samples WHERE serial = ? AND received_at >= ?
+                    ORDER BY received_at, id
+                    """,
+                    (serial, since),
+                )
+                # Only the latest report at each tick counts, even if it lacks watts.
+                latest = None
+                upcoming = next(rows, None)
+                for index in range(len(totals)):
+                    tick = start + index * 60
+                    while upcoming is not None and parse_timestamp(upcoming["received_at"]).timestamp() <= tick:
+                        latest, upcoming = upcoming, next(rows, None)
+                    if latest is None:
+                        continue
+                    watts = measured_watts(latest, tick, stale_seconds)
+                    if watts is not None:
+                        totals[index] += watts
+                        counts[index] += 1
+        return {
+            "start": start,
+            "step": 60,
+            "watts": [
+                round(watts, 2) if serials and count == len(serials) else None
+                for watts, count in zip(totals, counts)
+            ],
+        }
+
     def device_history(
         self, serial: str, hours: int, limit: int
     ) -> list[dict[str, Any]]:
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             rows = connection.execute(
                 """
                 SELECT source_timestamp, received_at, collector, status,
                        battery_charge, runtime_minutes, input_voltage,
-                       output_voltage, output_current, load_percent, power_watts
+                       output_voltage, output_current, load_percent, power_watts,
+                       json_extract(payload_json, '$.sample.apparent_power_va') AS apparent_power_va
                 FROM samples
                 WHERE serial = ? AND received_at >= ?
-                ORDER BY received_at ASC
+                ORDER BY received_at DESC, id DESC
                 LIMIT ?
                 """,
                 (serial, since.isoformat(), limit),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in reversed(rows)]
 
     def recent_events(self, limit: int) -> list[dict[str, Any]]:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             rows = connection.execute(
                 """
                 SELECT event_key, serial, source_event_id, event_time, reasoning,
@@ -329,7 +411,7 @@ class Database:
 
     def prune(self, retention_days: int) -> int:
         before = datetime.now(timezone.utc) - timedelta(days=retention_days)
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             cursor = connection.execute(
                 "DELETE FROM samples WHERE received_at < ?", (before.isoformat(),)
             )
@@ -348,7 +430,7 @@ class Database:
             "# TYPE ups_battery_charge_percent gauge",
             "# HELP ups_runtime_minutes Estimated remaining runtime in minutes.",
             "# TYPE ups_runtime_minutes gauge",
-            "# HELP ups_power_watts Latest reported average power draw in watts.",
+            "# HELP ups_power_watts Latest reported real power in watts.",
             "# TYPE ups_power_watts gauge",
         ]
         for device in devices:
@@ -387,6 +469,12 @@ def validate_payload(payload: Any) -> dict[str, Any]:
     if sample["status"] not in {"online", "on_battery", "warning", "unknown"}:
         raise ValueError("invalid sample status")
 
+    va = sample.get("apparent_power_va")
+    if va is not None and (type(va) not in (int, float) or not 0 <= va <= 1e9):
+        raise ValueError("invalid apparent power")
+    if sample.get("power_measurement") is not None:
+        require_string(sample, "power_measurement", 128)
+
     events = payload.get("events", [])
     if not isinstance(events, list) or len(events) > 100:
         raise ValueError("events must be a list containing no more than 100 items")
@@ -406,7 +494,7 @@ def require_string(value: dict[str, Any], key: str, max_length: int) -> None:
 
 
 def parse_timestamp(value: str | None) -> datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))

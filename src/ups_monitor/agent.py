@@ -89,6 +89,7 @@ def parse_nut_output(output: str, collector_name: str) -> dict[str, Any]:
             "output_current": optional_float(values.get("output.current")),
             "load_percent": optional_float(values.get("ups.load")),
             "power_watts": realpower,
+            "apparent_power_va": optional_float(values.get("ups.power")),
             "power_observed_at": timestamp if realpower is not None else None,
             "power_measurement": (
                 "NUT instantaneous real power" if realpower is not None else None

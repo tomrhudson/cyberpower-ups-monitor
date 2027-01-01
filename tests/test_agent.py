@@ -53,6 +53,24 @@ ups.status: OL
         self.assertEqual(payload["sample"]["status"], "online")
         self.assertIsNone(payload["sample"]["power_watts"])
 
+    def test_nut_output_power_is_independent_of_ratings_and_load(self) -> None:
+        base = ("device.model: Test UPS\ndevice.serial: TEST1\nups.load: 36\n"
+                "ups.power.nominal: 1500\nups.realpower.nominal: 1000\n")
+        for watts, va in [(338, 359), (0, 0), (None, None), (None, 91), (50, None)]:
+            with self.subTest(watts=watts, va=va):
+                data = base
+                if watts is not None:
+                    data += f"ups.realpower: {watts}\n"
+                if va is not None:
+                    data += f"ups.power: {va}\n"
+                payload = parse_nut_output(data, "test-collector")
+                sample = payload["sample"]
+                self.assertEqual(sample["power_watts"], watts)
+                self.assertEqual(sample["apparent_power_va"], va)
+                self.assertEqual(payload["device"]["rated_va"], 1500)
+                self.assertEqual(payload["device"]["rated_watts"], 1000)
+                self.assertEqual(sample["power_observed_at"] is None, watts is None)
+
     def test_maps_nut_status(self) -> None:
         self.assertEqual(map_nut_status("OL"), "online")
         self.assertEqual(map_nut_status("OB DISCHRG"), "on_battery")
