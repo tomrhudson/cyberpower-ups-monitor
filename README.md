@@ -1,7 +1,7 @@
 # CyberPower UPS Monitor
 
 A self-hosted, monitoring-only dashboard for multiple CyberPower UPS units.
-Small read-only collectors forward telemetry from PowerPanel Personal on
+Small read-only collectors forward telemetry from native macOS sensors or PowerPanel Personal on
 USB-connected Macs or Network UPS Tools (NUT) on Linux to one responsive web
 interface.
 
@@ -14,7 +14,8 @@ or shutdown endpoint.
 - Battery charge, estimated runtime, load, voltage, and frequency
 - Named protection roles and power paths for each active UPS
 - Inactive hardware separated from fleet health and alert counts
-- PowerPanel current-hour average watts when the UPS reports it
+- Real power (W), load (%), apparent power (VA) and output voltage (V) with selectable history
+- Separate labels for instantaneous readings and PowerPanel current-hour averages
 - Collector identity and data freshness
 - Deduplicated PowerPanel event history
 - Six-hour, 24-hour, and seven-day trends
@@ -24,6 +25,16 @@ or shutdown endpoint.
 
 PowerPanel's `EnergyConsumption` value is an hourly average, not an
 instantaneous watt measurement. The dashboard labels it accordingly.
+
+## Dashboard and wall view
+
+Open the dashboard at `/` or use `/#wall` for a dedicated display. Select any UPS to see its history, or press Escape to leave wall view. The dashboard polls every 30 seconds. Wall view keeps total power history visible and skips individual device history and events. Pause motion keeps telemetry updates running. The initial motion setting follows the browser's reduced-motion preference.
+
+Total output sums the latest fresh instantaneous watts from every active UPS. Both the receipt and measurement must be current. Inactive devices, VA ratings and hourly averages do not contribute. If a required reading is missing or stale, the total shows a dash and a coverage count. The sum describes monitored outputs. Cascaded UPS units can count the same load twice.
+
+Power history shows total output in watts over 1 hour, 6 hours, 24 hours or 7 days. Each point uses the last fresh reading from every currently active UPS at that minute boundary. The graph starts at the first complete sample in range and leaves gaps when coverage drops. Average and peak cover complete points only. Hover over the chart for time and watts.
+
+The room illustration appears for four active units matching Main Rack, RPS, AI Rack and Workstation by name. Other inventories retain the readings list. The illustration is schematic. Paths show status, and their animation speed is independent of wattage. A stale feed stops animating and its readings clear. A dash means unavailable. A measured zero remains visible.
 
 ## Architecture
 
@@ -97,7 +108,11 @@ The monitor listens on TCP 8787. Keep it on a trusted network or place it
 behind an authenticated reverse proxy. Restrict the ingest route separately if
 your proxy supports route-based access controls.
 
-## macOS collector installation
+## Native USB collectors
+
+A schema v1 sender can include `power_watts`, `load_percent`, `apparent_power_va`, `output_voltage`, `power_observed_at` and `power_measurement` in the sample. For instantaneous USB readings use the sample time and `HID instantaneous real power`. Use null or omit unavailable readings. Zero is a measured value. Device and history queries read VA from the stored sample JSON using SQLite JSON functions. No migration is required. PowerPanel is optional for native USB senders.
+
+## macOS PowerPanel collector installation
 
 PowerPanel Personal must be installed and actively recording the connected UPS.
 Copy this repository and the central ingest-token file to the Mac, then run:
@@ -135,6 +150,12 @@ sudo ./collector/linux/install.sh \
 The installer creates a hardened systemd oneshot service and timer that query
 the local NUT server once per minute. It reads telemetry only; it does not
 expose UPS commands through the dashboard.
+
+### NUT output measurements
+
+Use `upsc <ups>@localhost` to check which values the running driver exposes. The Linux collector maps `ups.realpower` to watts, `ups.power` to apparent power in VA, `ups.load` to percent load and `output.voltage` to volts. Zero is a measurement. An omitted field stays unavailable. The `.nominal` variables describe equipment ratings only.
+
+After a driver change, confirm the same device and collector, check driver CPU over multiple polls and compare successive NUT readings with the dashboard history. Preserve the existing polling mode and monitor service.
 
 ### CyberPower USB interrupt-loop troubleshooting
 
@@ -196,7 +217,8 @@ root-readable file rather than directly in source or Compose configuration.
 |---|---|---|
 | `/healthz` | GET | Service health |
 | `/api/v1/summary` | GET | Fleet rollup |
-| `/api/v1/devices` | GET | Current device readings |
+| `/api/v1/devices` | GET | Current device readings and complete fleet power in watts |
+| `/api/v1/power-history?hours=1` | GET | UTC start in Unix seconds, 60-second step and nullable totals for 1, 6, 24 or 168 hours |
 | `/api/v1/devices/{serial}/history` | GET | Time-series history |
 | `/api/v1/events` | GET | Deduplicated PowerPanel events |
 | `/api/v1/metrics` | GET | Prometheus text format |

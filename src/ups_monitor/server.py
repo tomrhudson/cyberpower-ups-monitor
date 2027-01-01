@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Settings, load_device_config
-from .db import Database, validate_payload
+from .db import Database, fleet_power, validate_payload
 
 
 MAX_BODY_BYTES = 1_048_576
@@ -47,12 +47,22 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.server.settings.stale_after_seconds,
                 )
                 return self.send_json(build_summary(devices))
-            if path == "/api/v1/devices":
+            if path in ("/api/v1/devices", "/api/v1/power-history"):
                 devices = self.server.database.list_devices(
                     self.server.device_config,
                     self.server.settings.stale_after_seconds,
                 )
-                return self.send_json({"devices": devices})
+                stale = self.server.settings.stale_after_seconds
+                if path == "/api/v1/power-history":
+                    raw = parse_qs(parsed.query).get("hours", ["1"])[0]
+                    if raw not in {"1", "6", "24", "168"}:
+                        return self.send_error_json(HTTPStatus.BAD_REQUEST, "invalid range")
+                    return self.send_json(
+                        self.server.database.power_history(devices, int(raw), stale)
+                    )
+                return self.send_json({
+                    "devices": devices, "power": fleet_power(devices, stale)
+                })
             if path.startswith("/api/v1/devices/") and path.endswith("/history"):
                 serial = unquote(path[len("/api/v1/devices/") : -len("/history")])
                 query = parse_qs(parsed.query)
