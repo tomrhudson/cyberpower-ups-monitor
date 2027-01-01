@@ -55,6 +55,40 @@ function dashboard() {
   return {api, find, context};
 }
 
+test("cards and chart preserve zero and overloads, leaving gaps for bad percentages", async () => {
+  const {api, context, find} = dashboard();
+  await settle();
+  const card = (battery_charge, load_percent) =>
+    context.createDeviceCard({...ups, status: "online", battery_charge, load_percent}, 0).innerHTML;
+  assert.match(card(0, 0), /Battery <b>0%/);
+  assert.match(card(0, 0), /Load<\/small>0%/);
+  assert.match(card(150, 115), /Load<\/small>115%/);
+  for (const invalid of [150, -1, null, undefined, true, "42"]) {
+    assert.match(card(invalid, 0), /Battery <b>—/);
+  }
+  assert.match(card(100, -1), /Load<\/small>—/);
+
+  const chart = find("#historyChart");
+  const ctx = chart.getContext();
+  const paths = [];
+  let path;
+  ctx.beginPath = () => { path = []; };
+  ctx.moveTo = (x, y) => path.push(["move", y]);
+  ctx.lineTo = (x, y) => path.push(["line", y]);
+  ctx.stroke = () => { if (ctx.lineWidth === 2) paths.push(path); };
+  chart.getContext = () => ctx;
+  find("#metric").value = "load_percent";
+  api.history = {samples: [[0, 0], [150, -1], [100, 100], [50, 115]].map(
+    ([battery_charge, load_percent], i) => ({received_at: i * 60000, battery_charge, load_percent})
+  )};
+  await context.loadHistory();
+  assert.equal(paths.length, 2);
+  for (const line of paths) {
+    assert.deepEqual(line.map(point => point[0]), ["move", "move", "line"]);
+  }
+  assert.ok(paths[1][2][1] < paths[1][1][1], "115% plots above 100%");
+});
+
 for (const [scenario, wall, devices] of [
   ["inactive UPS on dashboard", false, [{...ups, active: false}]],
   ["inactive UPS in wall view", true, [{...ups, active: false}]],

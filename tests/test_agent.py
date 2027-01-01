@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from ups_monitor.agent import map_nut_status, parse_nut_output, read_powerpanel
@@ -70,6 +72,47 @@ ups.status: OL
                 self.assertEqual(payload["device"]["rated_va"], 1500)
                 self.assertEqual(payload["device"]["rated_watts"], 1000)
                 self.assertEqual(sample["power_observed_at"] is None, watts is None)
+
+    def test_nut_percentages(self) -> None:
+        base = "device.model: Test\ndevice.serial: A\nups.status: OL OVER\n"
+        missing = parse_nut_output(base, "test")["sample"]
+        self.assertIsNone(missing["battery_charge"])
+        self.assertIsNone(missing["load_percent"])
+        for charge, load, expected in [
+            ("150", "115.5", (None, 115.5)),
+            ("-1", "-1", (None, None)),
+            ("N/A", "unknown", (None, None)),
+            ("NaN", "Inf", (None, None)),
+            ("", "", (None, None)),
+            ("0", "0", (0, 0)),
+            ("99.5", "100", (99.5, 100)),
+        ]:
+            with self.subTest(charge=charge, load=load):
+                data = base + f"battery.charge: {charge}\nups.load: {load}\n"
+                sample = parse_nut_output(data, "test")["sample"]
+                self.assertEqual((sample["battery_charge"], sample["load_percent"]), expected)
+                self.assertEqual(sample["status"], "warning")
+
+    def test_powerpanel_percentages_and_missing_load_estimate(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "PowerPanel.sqlite3"
+            create_powerpanel_database(path)
+            for charge, load, watts, expected in [
+                (255, 115, 300, (None, 115)),
+                ("N/A", -1, 300, (None, None)),
+                (100, "N/A", 300, (100, None)),
+                (0, 0, 300, (0, 0)),
+                (None, None, 1150, (None, 115)),
+                ("", "", 0, (None, 0)),
+                (50, None, -10, (50, None)),
+                (50, None, None, (50, None)),
+            ]:
+                with self.subTest(charge=charge, load=load, watts=watts):
+                    with closing(sqlite3.connect(path)) as conn, conn:
+                        conn.execute("UPDATE DeviceLog SET BatCap=?, DevLoad=?", (charge, load))
+                        conn.execute("UPDATE EnergyConsumption SET consumption=?", (watts,))
+                    sample = read_powerpanel(path, "test")["sample"]
+                    self.assertEqual((sample["battery_charge"], sample["load_percent"]), expected)
 
     def test_maps_nut_status(self) -> None:
         self.assertEqual(map_nut_status("OL"), "online")

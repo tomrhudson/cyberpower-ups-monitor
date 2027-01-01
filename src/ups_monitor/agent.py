@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from . import __version__
+from .percentages import percentage
 
 
 DEFAULT_DB = (
@@ -79,7 +80,7 @@ def parse_nut_output(output: str, collector_name: str) -> dict[str, Any]:
         "sample": {
             "timestamp": timestamp,
             "status": map_nut_status(values.get("ups.status", "")),
-            "battery_charge": optional_float(values.get("battery.charge")),
+            "battery_charge": sensor_percentage(values.get("battery.charge"), battery=True),
             "runtime_minutes": seconds_to_minutes(values.get("battery.runtime")),
             "battery_voltage": optional_float(values.get("battery.voltage")),
             "input_voltage": optional_float(values.get("input.voltage")),
@@ -87,7 +88,7 @@ def parse_nut_output(output: str, collector_name: str) -> dict[str, Any]:
             "output_voltage": optional_float(values.get("output.voltage")),
             "output_frequency": optional_float(values.get("output.frequency")),
             "output_current": optional_float(values.get("output.current")),
-            "load_percent": optional_float(values.get("ups.load")),
+            "load_percent": sensor_percentage(values.get("ups.load"), battery=False),
             "power_watts": realpower,
             "apparent_power_va": optional_float(values.get("ups.power")),
             "power_observed_at": timestamp if realpower is not None else None,
@@ -176,14 +177,15 @@ def read_powerpanel(db_path: Path, collector_name: str) -> dict[str, Any]:
         local_timestamp_to_utc(energy["createTime"]) if energy else None
     )
     rated_watts = optional_float(device["LP"])
-    load_percent = optional_float(device["DevLoad"])
+    # Only estimate a missing reading. A reported zero or bad sensor value
+    # must not be replaced by the current-hour average.
+    load = device["DevLoad"]
     if (
-        load_percent is None
-        and power_watts is not None
-        and rated_watts
-        and rated_watts > 0
+        load in (None, "")
+        and power_watts is not None and power_watts >= 0
+        and rated_watts is not None and rated_watts > 0
     ):
-        load_percent = round((power_watts / rated_watts) * 100, 1)
+        load = round((power_watts / rated_watts) * 100, 1)
 
     events = [build_event(serial, row) for row in reversed(event_rows)]
     return {
@@ -205,7 +207,7 @@ def read_powerpanel(db_path: Path, collector_name: str) -> dict[str, Any]:
         "sample": {
             "timestamp": source_timestamp,
             "status": status,
-            "battery_charge": optional_float(device["BatCap"]),
+            "battery_charge": sensor_percentage(device["BatCap"], battery=True),
             "runtime_minutes": optional_float(device["BatRun"]),
             "battery_voltage": optional_float(device["BatVolt"]),
             "battery_warning": optional_int(device["BatWar"]),
@@ -215,7 +217,7 @@ def read_powerpanel(db_path: Path, collector_name: str) -> dict[str, Any]:
             "output_frequency": optional_float(device["OutFreq"]),
             "output_current": optional_float(device["OutCur"]),
             "system_temperature": optional_float(device["SysTemp"]),
-            "load_percent": load_percent,
+            "load_percent": sensor_percentage(load, battery=False),
             "power_watts": power_watts,
             "power_observed_at": power_timestamp,
             "power_measurement": (
@@ -352,6 +354,16 @@ def normalized_string(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def sensor_percentage(value: Any, *, battery: bool) -> float | None:
+    # NUT and PowerPanel can supply text, unlike the numeric JSON API.
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    return percentage(value, battery=battery)
 
 
 def optional_float(value: Any) -> float | None:

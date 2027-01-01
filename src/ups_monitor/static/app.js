@@ -269,7 +269,7 @@ function createDeviceCard(device, i) {
   const age = device.received_at ? relativeTime(device.received_at) : "No report";
   const collector = device.collector || (device.expected_collectors || []).join(" / ") || "Pending";
   const average = device.power_measurement === "PowerPanel current-hour average";
-  const metric = (key, unit) => status === "offline" ? "—" : formatMetric(device[key], unit);
+  const metric = (key, unit) => status === "offline" ? "—" : formatMetric(reading(device, key), unit);
   const runtime = status === "offline" ? "—" : formatRuntime(device.runtime_minutes);
   const idleRPS = /\bRPS\b/i.test(device.name) && status === "online" &&
     numberOrNull(device.power_watts) === 0 && numberOrNull(device.runtime_minutes) !== null;
@@ -482,7 +482,7 @@ function drawChart() {
   const field = elements.metric.value;
   const unit = {power_watts: "W", load_percent: "%", apparent_power_va: "VA", output_voltage: "V"}[field];
   const label = elements.metric.selectedOptions[0].textContent;
-  const available = samples.some(item => numberOrNull(item[field]) !== null);
+  const available = samples.some(item => reading(item, field) !== null);
   elements.metricLegend.textContent = available ? label : label + " unavailable";
   canvas.setAttribute("aria-label", "Battery charge and " + elements.metricLegend.textContent);
   elements.emptyChart.hidden = samples.length > 1;
@@ -505,7 +505,7 @@ function drawChart() {
   const minTime = Math.min(...timestamps);
   const maxTime = Math.max(...timestamps);
   const powerValues = samples
-    .map((item) => numberOrNull(item[field]))
+    .map((item) => reading(item, field))
     .filter((value) => value !== null);
   const maxPower = Math.max(field === "load_percent" ? 100 : 1, Math.ceil(Math.max(0, ...powerValues) * 1.1));
 
@@ -526,8 +526,7 @@ function drawChart() {
   const xFor = (time) =>
     padding.left +
     ((time - minTime) / Math.max(maxTime - minTime, 1)) * plotWidth;
-  const batteryY = (value) =>
-    padding.top + (1 - Math.max(0, Math.min(value, 100)) / 100) * plotHeight;
+  const batteryY = value => padding.top + (1 - value / 100) * plotHeight;
   const powerY = (value) =>
     padding.top + (1 - Math.max(0, value) / maxPower) * plotHeight;
 
@@ -563,7 +562,7 @@ function drawLine(context, samples, timestamps, field, xFor, yFor, color) {
   let drawing = false;
   let lastPoint;
   samples.forEach((sample, index) => {
-    const value = numberOrNull(sample[field]);
+    const value = reading(sample, field);
     if (value === null) {
       drawing = false;
       return;
@@ -598,8 +597,7 @@ function formatRuntime(value) {
   return `${Math.round(minutes)} <small>min</small>`;
 }
 
-function formatMetric(value, unit) {
-  const number = numberOrNull(value);
+function formatMetric(number, unit) {
   if (number === null) return "—";
   const digits = Number.isInteger(number) ? 0 : 1;
   return `${number.toFixed(digits)}${unit}`;
@@ -636,6 +634,16 @@ function formatDateTime(value) {
 
 function formatTime(date) {
   return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function reading(sample, field) {
+  const value = sample[field];
+  if (field === "battery_charge" || field === "load_percent") {
+    if (!Number.isFinite(value) || value < 0) return null;
+    if (field === "battery_charge" && value > 100) return null;
+    return value;
+  }
+  return numberOrNull(value);
 }
 
 function numberOrNull(value) {

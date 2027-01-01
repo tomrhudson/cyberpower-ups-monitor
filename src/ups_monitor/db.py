@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .percentages import percentage
+
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -70,6 +72,24 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_time
 ON events(event_time DESC);
 """
+
+
+# Older samples can contain booleans or text coerced to numbers by SQLite.
+# Check the original JSON types before trusting the two REAL columns.
+PERCENTAGE_COLUMNS = """
+    CASE WHEN json_type(s.payload_json, '$.sample.battery_charge') IN ('integer', 'real')
+         THEN s.battery_charge END AS battery_charge,
+    CASE WHEN json_type(s.payload_json, '$.sample.load_percent') IN ('integer', 'real')
+         THEN s.load_percent END AS load_percent
+"""
+
+
+def normalize_percentages(sample: dict[str, Any]) -> dict[str, Any]:
+    if "battery_charge" in sample:
+        sample["battery_charge"] = percentage(sample["battery_charge"], battery=True)
+    if "load_percent" in sample:
+        sample["load_percent"] = percentage(sample["load_percent"], battery=False)
+    return sample
 
 
 def utc_now() -> str:
@@ -243,19 +263,18 @@ class Database:
     ) -> list[dict[str, Any]]:
         with closing(self.connect()) as connection, connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT
                     d.*,
                     s.source_timestamp,
                     s.received_at,
                     s.collector,
                     s.status,
-                    s.battery_charge,
+                    {PERCENTAGE_COLUMNS},
                     s.runtime_minutes,
                     s.input_voltage,
                     s.output_voltage,
                     s.output_current,
-                    s.load_percent,
                     s.power_watts,
                     s.power_observed_at,
                     json_extract(s.payload_json, '$.sample.apparent_power_va') AS apparent_power_va,
@@ -271,7 +290,7 @@ class Database:
                 """
             ).fetchall()
 
-        by_serial = {row["serial"]: dict(row) for row in rows}
+        by_serial = {row["serial"]: normalize_percentages(dict(row)) for row in rows}
         for serial, metadata in configured.items():
             by_serial.setdefault(
                 serial,
@@ -381,19 +400,19 @@ class Database:
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
         with closing(self.connect()) as connection, connection:
             rows = connection.execute(
-                """
+                f"""
                 SELECT source_timestamp, received_at, collector, status,
-                       battery_charge, runtime_minutes, input_voltage,
-                       output_voltage, output_current, load_percent, power_watts,
+                       {PERCENTAGE_COLUMNS}, runtime_minutes, input_voltage,
+                       output_voltage, output_current, power_watts,
                        json_extract(payload_json, '$.sample.apparent_power_va') AS apparent_power_va
-                FROM samples
+                FROM samples s
                 WHERE serial = ? AND received_at >= ?
                 ORDER BY received_at DESC, id DESC
                 LIMIT ?
                 """,
                 (serial, since.isoformat(), limit),
             ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+        return [normalize_percentages(dict(row)) for row in reversed(rows)]
 
     def recent_events(self, limit: int) -> list[dict[str, Any]]:
         with closing(self.connect()) as connection, connection:
@@ -485,7 +504,7 @@ def validate_payload(payload: Any) -> dict[str, Any]:
         require_string(event, "timestamp", 64)
         require_string(event, "description", 500)
 
-    return payload
+    return {**payload, "sample": normalize_percentages(sample.copy())}
 
 
 def require_string(value: dict[str, Any], key: str, max_length: int) -> None:
