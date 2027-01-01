@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,27 @@ from tests.helpers import sample_payload
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_accepts_numeric_schema_version_one(self) -> None:
+        for token in ("1", "1.0", "1e0"):
+            with self.subTest(token=token):
+                payload = sample_payload()
+                payload["schema_version"] = json.loads(token)
+                self.assertEqual(validate_payload(payload)["schema_version"], 1)
+
+    def test_rejects_invalid_schema_versions(self) -> None:
+        for invalid in (True, False, 0, 2, 1.5, "1", None, [], {}):
+            with self.subTest(version=invalid):
+                payload = sample_payload()
+                payload["schema_version"] = invalid
+                with self.assertRaisesRegex(ValueError, "unsupported schema_version"):
+                    validate_payload(payload)
+
+    def test_rejects_missing_schema_version(self) -> None:
+        payload = sample_payload()
+        del payload["schema_version"]
+        with self.assertRaisesRegex(ValueError, "unsupported schema_version"):
+            validate_payload(payload)
+
     def test_hid_samples_and_legacy_history(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "test.sqlite3")

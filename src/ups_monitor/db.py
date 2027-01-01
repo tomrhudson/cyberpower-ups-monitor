@@ -451,7 +451,8 @@ class Database:
 def validate_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
-    if payload.get("schema_version") != 1:
+    version = payload.get("schema_version")
+    if type(version) not in (int, float) or version != 1:
         raise ValueError("unsupported schema_version")
 
     collector = payload.get("collector")
