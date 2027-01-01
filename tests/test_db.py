@@ -38,13 +38,13 @@ class DatabaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "test.sqlite3")
             payload = sample_payload()
-            db.ingest(validate_payload(payload))
+            db.ingest(payload)
             self.assertIsNone(db.list_devices({}, 600)[0]["apparent_power_va"])
             for watts, va, load in [(240, 255, 24), (0, 0, 0)]:
                 payload["sample"].update(power_watts=watts, apparent_power_va=va,
                                          load_percent=load, output_voltage=121,
                                          power_measurement="HID instantaneous real power")
-                db.ingest(validate_payload(payload))
+                db.ingest(payload)
             latest = db.list_devices({}, 600)[0]
             self.assertEqual(latest["power_measurement"], "HID instantaneous real power")
             self.assertEqual(latest["apparent_power_va"], 0)
@@ -71,13 +71,13 @@ class DatabaseTests(unittest.TestCase):
         del payload["sample"]["battery_charge"]
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "test.sqlite3")
-            db.ingest(validate_payload(payload))
+            db.ingest(payload)
             for row in (db.list_devices({}, 180)[0], db.device_history("TEST123", 6, 1)[0]):
                 self.assertIsNone(row["battery_charge"])
                 self.assertIsNone(row["load_percent"])
             self.assertNotIn("ups_battery_charge_percent{", db.metrics({}, 180))
 
-    def test_percentage_storage_history_and_metrics(self) -> None:
+    def test_direct_ingest_percentage_storage_history_and_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "test.sqlite3")
             expected = []
@@ -86,12 +86,17 @@ class DatabaseTests(unittest.TestCase):
                 (100, 115.5, (100, 115.5)),
                 (48.5, -1, (48.5, None)),
                 (150, 115, (None, 115)),
+                (False, 0, (None, 0)),
+                (0, True, (0, None)),
+                ("75", "115", (None, None)),
+                (float("nan"), 115.5, (None, 115.5)),
+                (72.5, float("inf"), (72.5, None)),
                 (None, None, (None, None)),
             ]:
                 payload = sample_payload()
                 payload["sample"].update(battery_charge=charge, load_percent=load,
                                          power_measurement="HID instantaneous real power")
-                db.ingest(validate_payload(payload))
+                db.ingest(payload)
                 expected.append(pair)
                 device = db.list_devices({}, 180)[0]
                 self.assertEqual((device["battery_charge"], device["load_percent"]), pair)
@@ -109,6 +114,19 @@ class DatabaseTests(unittest.TestCase):
                     self.assertEqual(row[:2], pair)
                     sample = json.loads(row["payload_json"])["sample"]
                     self.assertEqual((sample["battery_charge"], sample["load_percent"]), pair)
+
+    def test_direct_ingest_rejects_invalid_status_before_any_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite3")
+            payload = sample_payload()
+            payload["sample"]["status"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "invalid sample status"):
+                db.ingest(payload)
+
+            with closing(db.connect()) as conn:
+                for table in ("collectors", "devices", "samples", "events"):
+                    with self.subTest(table=table):
+                        self.assertIsNone(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone())
 
     def test_direct_ingest_clears_invalid_charge_and_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -138,7 +156,7 @@ class DatabaseTests(unittest.TestCase):
     def test_legacy_bad_percentages_are_unavailable_on_read(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             db = Database(Path(folder) / "test.sqlite3")
-            db.ingest(validate_payload(sample_payload()))
+            db.ingest(sample_payload())
             for charge, load, expected in [
                 (150, 115, (None, 115)), ("N/A", -1, (None, None)),
                 (True, "42", (None, None)), (0, 0, (0, 0)),
@@ -163,7 +181,7 @@ class DatabaseTests(unittest.TestCase):
     def test_ingest_and_list_devices(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Database(Path(temporary) / "monitor.sqlite3")
-            payload = validate_payload(sample_payload())
+            payload = sample_payload()
             database.ingest(payload)
             database.ingest(payload)
 
@@ -219,7 +237,7 @@ class DatabaseTests(unittest.TestCase):
     def test_device_configuration_exposes_power_role_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Database(Path(temporary) / "monitor.sqlite3")
-            database.ingest(validate_payload(sample_payload()))
+            database.ingest(sample_payload())
             devices = database.list_devices(
                 {
                     "TEST123": {
