@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Settings, load_device_config
-from .db import Database, fleet_power, validate_payload
+from .db import Database, fleet_power
 
 
 MAX_BODY_BYTES = 1_048_576
@@ -108,8 +108,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "invalid request size"
                 )
             payload = json.loads(self.rfile.read(length))
-            validated = validate_payload(payload)
-            self.server.database.ingest(validated)
+            self.server.database.ingest(payload)
             self.server.database.prune(self.server.settings.retention_days)
             return self.send_json({"ok": True}, HTTPStatus.ACCEPTED)
         except (ValueError, json.JSONDecodeError) as error:
