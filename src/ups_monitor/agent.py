@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import platform
 import socket
 import sqlite3
@@ -61,7 +62,7 @@ def parse_nut_output(output: str, collector_name: str) -> dict[str, Any]:
         raise RuntimeError("NUT response is missing model or serial")
 
     timestamp = datetime.now(timezone.utc).isoformat()
-    realpower = optional_float(values.get("ups.realpower"))
+    realpower = nut_float(values.get("ups.realpower"))
     return {
         "schema_version": 1,
         "collector": {
@@ -74,23 +75,23 @@ def parse_nut_output(output: str, collector_name: str) -> dict[str, Any]:
             "serial": serial,
             "model": model,
             "firmware": values.get("device.firmware"),
-            "rated_va": optional_float(values.get("ups.power.nominal")),
-            "rated_watts": optional_float(values.get("ups.realpower.nominal")),
+            "rated_va": nut_float(values.get("ups.power.nominal")),
+            "rated_watts": nut_float(values.get("ups.realpower.nominal")),
         },
         "sample": {
             "timestamp": timestamp,
             "status": map_nut_status(values.get("ups.status", "")),
             "battery_charge": sensor_percentage(values.get("battery.charge"), battery=True),
             "runtime_minutes": seconds_to_minutes(values.get("battery.runtime")),
-            "battery_voltage": optional_float(values.get("battery.voltage")),
-            "input_voltage": optional_float(values.get("input.voltage")),
-            "input_frequency": optional_float(values.get("input.frequency")),
-            "output_voltage": optional_float(values.get("output.voltage")),
-            "output_frequency": optional_float(values.get("output.frequency")),
-            "output_current": optional_float(values.get("output.current")),
+            "battery_voltage": nut_float(values.get("battery.voltage")),
+            "input_voltage": nut_float(values.get("input.voltage")),
+            "input_frequency": nut_float(values.get("input.frequency")),
+            "output_voltage": nut_float(values.get("output.voltage")),
+            "output_frequency": nut_float(values.get("output.frequency")),
+            "output_current": nut_float(values.get("output.current")),
             "load_percent": sensor_percentage(values.get("ups.load"), battery=False),
             "power_watts": realpower,
-            "apparent_power_va": optional_float(values.get("ups.power")),
+            "apparent_power_va": nut_float(values.get("ups.power")),
             "power_observed_at": timestamp if realpower is not None else None,
             "power_measurement": (
                 "NUT instantaneous real power" if realpower is not None else None
@@ -112,8 +113,19 @@ def map_nut_status(value: str) -> str:
     return "unknown"
 
 
-def seconds_to_minutes(value: Any) -> float | None:
-    seconds = optional_float(value)
+def nut_float(value: str | None) -> float | None:
+    """Treat unavailable NUT readings as missing without losing the sample."""
+    if value is None:
+        return None
+    try:
+        reading = float(value)
+    except ValueError:
+        return None
+    return reading if math.isfinite(reading) else None
+
+
+def seconds_to_minutes(value: str | None) -> float | None:
+    seconds = nut_float(value)
     return round(seconds / 60, 1) if seconds is not None else None
 
 
