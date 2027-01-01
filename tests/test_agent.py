@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -72,6 +73,65 @@ ups.status: OL
                 self.assertEqual(payload["device"]["rated_va"], 1500)
                 self.assertEqual(payload["device"]["rated_watts"], 1000)
                 self.assertEqual(sample["power_observed_at"] is None, watts is None)
+
+    def test_nut_optional_readings_preserve_the_sample(self) -> None:
+        base = (
+            "device.model: Test UPS\ndevice.serial: TEST1\nups.status: OL\n"
+            "ups.realpower: 150\nbattery.charge: 90\nups.load: 15\n"
+        )
+        for key, section, field in [
+            ("input.voltage", "sample", "input_voltage"),
+            ("input.frequency", "sample", "input_frequency"),
+            ("output.voltage", "sample", "output_voltage"),
+            ("output.frequency", "sample", "output_frequency"),
+            ("output.current", "sample", "output_current"),
+            ("battery.voltage", "sample", "battery_voltage"),
+            ("battery.runtime", "sample", "runtime_minutes"),
+            ("ups.power", "sample", "apparent_power_va"),
+            ("ups.power.nominal", "device", "rated_va"),
+            ("ups.realpower.nominal", "device", "rated_watts"),
+        ]:
+            for value in ("N/A", "", "  ", "nan", "inf", "-Infinity", "1e999", "0"):
+                with self.subTest(key=key, value=value):
+                    payload = parse_nut_output(base + f"{key}: {value}\n", "test")
+                    json.dumps(payload, allow_nan=False)
+                    self.assertEqual(payload[section][field], 0 if value == "0" else None)
+                    sample = payload["sample"]
+                    self.assertEqual(sample["status"], "online")
+                    self.assertEqual(sample["battery_charge"], 90)
+                    self.assertEqual(sample["load_percent"], 15)
+                    self.assertEqual(sample["power_watts"], 150)
+                    self.assertEqual(sample["power_observed_at"], sample["timestamp"])
+                    self.assertEqual(sample["power_measurement"], "NUT instantaneous real power")
+
+    def test_nut_power_metadata_requires_a_valid_reading(self) -> None:
+        base = (
+            "device.model: Test UPS\ndevice.serial: TEST1\nups.status: OB LB\n"
+            "ups.power: 180\nbattery.runtime: 90\n"
+        )
+        for value in ("unknown", "", "NaN", "+inf", "-inf", "0"):
+            with self.subTest(value=value):
+                payload = parse_nut_output(base + f"ups.realpower: {value}\n", "test")
+                json.dumps(payload, allow_nan=False)
+                sample = payload["sample"]
+                self.assertEqual(sample["status"], "on_battery")
+                self.assertEqual(sample["apparent_power_va"], 180)
+                self.assertEqual(sample["runtime_minutes"], 1.5)
+                if value == "0":
+                    self.assertEqual(sample["power_watts"], 0)
+                    self.assertEqual(sample["power_observed_at"], sample["timestamp"])
+                    self.assertEqual(sample["power_measurement"], "NUT instantaneous real power")
+                else:
+                    self.assertIsNone(sample["power_watts"])
+                    self.assertIsNone(sample["power_observed_at"])
+                    self.assertIsNone(sample["power_measurement"])
+
+    def test_nut_requires_model_and_serial(self) -> None:
+        for identity in ("device.model: Test UPS", "device.serial: TEST1"):
+            with self.subTest(identity=identity), self.assertRaisesRegex(
+                RuntimeError, "missing model or serial"
+            ):
+                parse_nut_output(f"{identity}\nups.status: OL\nups.realpower: 150\n", "test")
 
     def test_nut_percentages(self) -> None:
         base = "device.model: Test\ndevice.serial: A\nups.status: OL OVER\n"

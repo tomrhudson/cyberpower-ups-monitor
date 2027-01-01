@@ -165,7 +165,7 @@ expose UPS commands through the dashboard.
 
 ### NUT output measurements
 
-Use `upsc <ups>@localhost` to check which values the running driver exposes. The Linux collector maps `ups.realpower` to watts, `ups.power` to apparent power in VA, `ups.load` to percent load and `output.voltage` to volts. Zero is a measurement. An omitted field stays unavailable. The `.nominal` variables describe equipment ratings only.
+Use `upsc <ups>@localhost` to check which values the running driver exposes. The Linux collector maps `ups.realpower` to watts, `ups.power` to apparent power in VA, `ups.load` to percent load and `output.voltage` to volts. Zero is a measurement. Missing, empty, malformed or nonfinite optional numeric readings become null. The collector still sends the rest of the sample. The `.nominal` variables describe equipment ratings only.
 
 After a driver change, confirm the same device and collector, check driver CPU over multiple polls and compare successive NUT readings with the dashboard history. Preserve the existing polling mode and monitor service.
 
