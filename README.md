@@ -30,6 +30,8 @@ instantaneous watt measurement. The dashboard labels it accordingly.
 
 Open the dashboard at `/` or use `/#wall` for a dedicated display. Select any UPS to see its history, or press Escape to leave wall view. The dashboard polls every 30 seconds. Wall view keeps total power history visible and skips individual device history and events. Pause motion keeps telemetry updates running. The initial motion setting follows the browser's reduced-motion preference.
 
+When a refresh finds no active UPS units, the dashboard clears the selected device’s title, details and chart, even in wall view. Late replies cannot restore the old chart. When an active unit returns, the dashboard selects it automatically and loads its history. In wall view, history loads when you return to the dashboard.
+
 Total output sums the latest fresh instantaneous watts from every active UPS. Both the receipt and measurement must be current. Inactive devices, VA ratings and hourly averages do not contribute. If a required reading is missing or stale, the total shows a dash and a coverage count. The sum describes monitored outputs. Cascaded UPS units can count the same load twice.
 
 Power history shows total output in watts over 1 hour, 6 hours, 24 hours or 7 days. Each point uses the last fresh reading from every currently active UPS at that minute boundary. The graph starts at the first complete sample in range and leaves gaps when coverage drops. Average and peak cover complete points only. Hover over the chart for time and watts.
@@ -79,6 +81,8 @@ export UPS_MONITOR_INGEST_TOKEN=development-only-token
 export UPS_MONITOR_DEVICE_CONFIG="$PWD/config/devices.json"
 python3 -m ups_monitor
 ```
+
+The dashboard regression tests use Node.js 18 or newer and synthetic responses. They run as part of the Python suite when `node` is on the path. Without Node.js, the suite skips the dashboard tests.
 
 Run the automated tests:
 

@@ -226,6 +226,8 @@ async function refresh() {
     elements.refreshButton.disabled = false;
   }
   if (!document.body.classList.contains("wall")) refreshDetails();
+  // With no selection, loadHistory clears hidden details and invalidates pending replies without fetching.
+  else if (state.selectedSerial === null) loadHistory();
 }
 
 async function refreshDetails() {
@@ -458,8 +460,8 @@ async function loadHistory() {
     selected.model, selected.location, selected.role, selected.power_path || selected.loads,
     selected.runtime_note
   ].filter(Boolean).join(" · ") : "";
+  elements.emptyChart.textContent = selected ? "Waiting for history samples." : "No active UPS.";
   if (!selected) return;
-  elements.emptyChart.textContent = "Waiting for history samples.";
   try {
     const payload = await getJSON(
       `/api/v1/devices/${encodeURIComponent(selected.serial)}/history?hours=${state.hours}&limit=10000`,
